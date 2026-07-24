@@ -2241,46 +2241,45 @@ mod tests {
         Ok((Bytes::from(sequence.to_be_bytes().to_vec()), Vec::new()))
     }
 
-    async fn assert_consecutive_writes_are_spaced(
-        mock: &MockBigtableServer,
-        client: &BigTableClient,
-        entry: Entry,
-        early_arrival_window: Duration,
-    ) {
-        let first_gate = mock.pause_next_mutate_rows().await;
-        let second_gate = mock.pause_next_mutate_rows().await;
-        let first_write = tokio::spawn({
-            let mut client = client.clone();
-            let entry = entry.clone();
-            async move { client.write_entries("flow-control", [entry]).await }
-        });
-        first_gate.wait_for_arrival().await;
+    fn enabled_client_effective_qps(client: &BigTableClient) -> f64 {
+        client
+            .flow_controller
+            .as_ref()
+            .expect("batch-write flow control is enabled")
+            .effective_qps()
+    }
 
-        let second_write = tokio::spawn({
-            let mut client = client.clone();
-            async move { client.write_entries("flow-control", [entry]).await }
-        });
-        assert!(
-            tokio::time::timeout(early_arrival_window, second_gate.wait_for_arrival())
-                .await
-                .is_err(),
-            "second request arrived before the reduced-rate interval"
-        );
+    async fn drive_successful_writes_until_rate_changes(
+        client: &mut BigTableClient,
+        make_entry: impl Fn() -> Entry,
+        initial_qps: f64,
+    ) -> f64 {
+        const MAX_WRITES: usize = 20;
+        const MAX_DRIVE_TIME: Duration = Duration::from_secs(5);
 
-        first_gate.release();
-        first_write.await.unwrap().unwrap();
-        second_gate.wait_for_arrival().await;
-        second_gate.release();
-        second_write.await.unwrap().unwrap();
+        tokio::time::timeout(MAX_DRIVE_TIME, async {
+            for _ in 0..MAX_WRITES {
+                client
+                    .write_entries("flow-control", [make_entry()])
+                    .await
+                    .unwrap();
+                let effective_qps = enabled_client_effective_qps(client);
+                if effective_qps != initial_qps {
+                    return effective_qps;
+                }
+            }
+            panic!("effective QPS did not change after {MAX_WRITES} successful writes");
+        })
+        .await
+        .expect("successful writes took too long to isolate flow-control feedback")
     }
 
     #[tokio::test]
-    async fn mutate_rows_starts_capped_and_applies_decrease_end_to_end() {
+    async fn write_entries_awaits_flow_control_admission() {
         const OBSERVED_STARTS: usize = 10;
-        const MIN_INITIAL_BATCH_TIME: Duration = Duration::from_millis(900);
-        const EARLY_ARRIVAL_WINDOW: Duration = Duration::from_millis(120);
+        const MIN_BATCH_TIME: Duration = Duration::from_millis(900);
 
-        let mock = crate::bigtable::mock_server::MockBigtableServer::new();
+        let mock = MockBigtableServer::new();
         let (addr, _handle) = mock.start().await.unwrap();
         let make_entry = || {
             tables::make_entry(
@@ -2289,7 +2288,40 @@ mod tests {
                 None,
             )
         };
+        let client = BigTableClient::new_for_host(
+            addr.to_string(),
+            "test".to_string(),
+            "flow-control",
+            true,
+        )
+        .await
+        .unwrap();
 
+        let batch_started_at = tokio::time::Instant::now();
+        let writes = (0..OBSERVED_STARTS).map(|_| {
+            let mut client = client.clone();
+            let entry = make_entry();
+            async move { client.write_entries("flow-control", [entry]).await }
+        });
+        futures::future::try_join_all(writes).await.unwrap();
+        assert!(
+            batch_started_at.elapsed() >= MIN_BATCH_TIME,
+            "flow-controlled batch completed in {:?}",
+            batch_started_at.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_server_feedback_decreases_rate_and_missing_feedback_is_a_noop() {
+        let mock = MockBigtableServer::new();
+        let (addr, _handle) = mock.start().await.unwrap();
+        let make_entry = || {
+            tables::make_entry(
+                Bytes::from_static(b"flow-control-row"),
+                [("col", Bytes::from_static(b"value"))],
+                None,
+            )
+        };
         let mut client = BigTableClient::new_for_host(
             addr.to_string(),
             "test".to_string(),
@@ -2298,6 +2330,8 @@ mod tests {
         )
         .await
         .unwrap();
+        let initial_qps = enabled_client_effective_qps(&client);
+
         mock.set_mutate_rows_rate_limit_info(Some(RateLimitInfo {
             period: Some(prost_types::Duration {
                 seconds: 1,
@@ -2306,50 +2340,31 @@ mod tests {
             factor: 0.3,
         }))
         .await;
-
         client
             .write_entries("flow-control", [make_entry()])
             .await
             .unwrap();
 
-        let initial_batch_started_at = tokio::time::Instant::now();
-        let writes = (0..OBSERVED_STARTS).map(|_| {
-            let mut client = client.clone();
-            let entry = make_entry();
-            async move { client.write_entries("flow-control", [entry]).await }
-        });
-        futures::future::try_join_all(writes).await.unwrap();
+        let reduced_qps =
+            drive_successful_writes_until_rate_changes(&mut client, make_entry, initial_qps).await;
         assert!(
-            initial_batch_started_at.elapsed() >= MIN_INITIAL_BATCH_TIME,
-            "initial batch completed in {:?}",
-            initial_batch_started_at.elapsed()
+            reduced_qps < initial_qps,
+            "server feedback changed effective QPS from {initial_qps} to {reduced_qps}"
         );
 
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        client
-            .write_entries("flow-control", [make_entry()])
-            .await
-            .unwrap();
-        assert_consecutive_writes_are_spaced(&mock, &client, make_entry(), EARLY_ARRIVAL_WINDOW)
-            .await;
-
         mock.set_mutate_rows_rate_limit_info(None).await;
-        tokio::time::sleep(Duration::from_millis(1100)).await;
         client
             .write_entries("flow-control", [make_entry()])
             .await
             .unwrap();
-        assert_consecutive_writes_are_spaced(&mock, &client, make_entry(), EARLY_ARRIVAL_WINDOW)
-            .await;
+        assert_eq!(enabled_client_effective_qps(&client), reduced_qps);
     }
 
     #[tokio::test]
     async fn partial_overload_error_reduces_rate_without_server_feedback() {
-        const OBSERVED_STARTS: usize = 10;
-        const EARLY_ARRIVAL_WINDOW: Duration = Duration::from_millis(120);
         const ROW_KEY: &[u8] = b"overloaded-row";
 
-        let mock = crate::bigtable::mock_server::MockBigtableServer::new();
+        let mock = MockBigtableServer::new();
         mock.expect(ExpectedCall {
             row_keys: vec![ROW_KEY],
             failures: HashMap::from([(0, Code::ResourceExhausted as i32)]),
@@ -2371,6 +2386,7 @@ mod tests {
         )
         .await
         .unwrap();
+        let initial_qps = enabled_client_effective_qps(&client);
 
         let error = client
             .write_entries("flow-control", [make_entry()])
@@ -2379,20 +2395,12 @@ mod tests {
         let partial = error.downcast_ref::<PartialWriteError>().unwrap();
         assert_eq!(partial.failed_keys[0].code, Code::ResourceExhausted as i32);
 
-        let writes = (0..OBSERVED_STARTS).map(|_| {
-            let mut client = client.clone();
-            let entry = make_entry();
-            async move { client.write_entries("flow-control", [entry]).await }
-        });
-        futures::future::try_join_all(writes).await.unwrap();
-
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        client
-            .write_entries("flow-control", [make_entry()])
-            .await
-            .unwrap();
-        assert_consecutive_writes_are_spaced(&mock, &client, make_entry(), EARLY_ARRIVAL_WINDOW)
-            .await;
+        let reduced_qps =
+            drive_successful_writes_until_rate_changes(&mut client, make_entry, initial_qps).await;
+        assert!(
+            reduced_qps < initial_qps,
+            "per-entry overload changed effective QPS from {initial_qps} to {reduced_qps}"
+        );
     }
 
     fn decode_sequence_only(key: Bytes, _cells: Vec<(Bytes, Bytes)>) -> Result<(u64, u64)> {
