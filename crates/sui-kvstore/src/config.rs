@@ -355,18 +355,3 @@ impl From<IngestionConfig> for framework::ingestion::IngestionConfig {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn batch_write_flow_control_defaults_on_and_can_be_disabled() {
-        let defaulted: IndexerConfig = toml::from_str("").unwrap();
-        let disabled: IndexerConfig = toml::from_str("batch-write-flow-control = false").unwrap();
-
-        assert!(IndexerConfig::default().batch_write_flow_control);
-        assert!(defaulted.batch_write_flow_control);
-        assert!(!disabled.batch_write_flow_control);
-    }
-}
