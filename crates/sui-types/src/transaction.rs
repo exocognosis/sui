@@ -112,6 +112,10 @@ mod address_balance_gas_tests;
 #[path = "unit_tests/transaction_claims_tests.rs"]
 mod transaction_claims_tests;
 
+#[cfg(test)]
+#[path = "unit_tests/allowed_proposers_tests.rs"]
+mod allowed_proposers_tests;
+
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize)]
 pub enum CallArg {
     // contains no structs or objects
@@ -2316,7 +2320,7 @@ pub fn is_gasless_transaction(gas_data: &GasData, transaction_kind: &Transaction
     is_gas_paid_from_address_balance(gas_data, transaction_kind) && gas_data.price == 0
 }
 
-#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize)]
 pub enum TransactionExpiration {
     /// The transaction has no expiration
     None,
@@ -2346,19 +2350,98 @@ pub enum TransactionExpiration {
         /// User-provided uniqueness identifier to differentiate otherwise identical transactions
         nonce: u32,
     },
+    /// Everything in `ValidDuring`, plus a restriction on which validators may propose the
+    /// transaction in consensus.
+    Validity {
+        /// Transaction invalid before this epoch. Must equal current epoch.
+        min_epoch: Option<EpochId>,
+        /// Transaction expires after this epoch. Must equal current epoch
+        max_epoch: Option<EpochId>,
+        /// Future support for sub-epoch timing (not yet implemented)
+        min_timestamp: Option<u64>,
+        /// Future support for sub-epoch timing (not yet implemented)
+        max_timestamp: Option<u64>,
+        /// Network identifier to prevent cross-chain replay
+        chain: ChainIdentifier,
+        /// User-provided uniqueness identifier to differentiate otherwise identical transactions
+        nonce: u32,
+        /// Indices into the current epoch's committee of the validators allowed to propose this
+        /// transaction in consensus. Must be non-empty and strictly increasing. Proposal by any
+        /// other validator is byzantine behavior and invalidates the whole block.
+        allowed_proposers: Vec<u32>,
+    },
+}
+
+/// The fields shared by the `ValidDuring` and `Validity` expiration variants.
+pub struct ValidityWindow<'a> {
+    pub min_epoch: &'a Option<EpochId>,
+    pub max_epoch: &'a Option<EpochId>,
+    pub min_timestamp: &'a Option<u64>,
+    pub max_timestamp: &'a Option<u64>,
+    pub chain: &'a ChainIdentifier,
 }
 
 impl TransactionExpiration {
     /// Validators remember all executed transaction digests from the current and previous
-    /// epoch. Therefore, ValidDuring with a one or two epoch range provides replay protection.
+    /// epoch. Therefore, a one or two epoch validity window provides replay protection.
     /// Either the transaction is statically invalid (current epoch not within range) or the
     /// validator will remember if the transaction was already executed.
     pub fn is_replay_protected(&self) -> bool {
-        matches!(self, TransactionExpiration::ValidDuring {
+        matches!(
+            self.validity_window(),
+            Some(ValidityWindow {
                 min_epoch: Some(min_epoch),
                 max_epoch: Some(max_epoch),
                 ..
-            } if *max_epoch == *min_epoch || *max_epoch == min_epoch.saturating_add(1))
+            }) if *max_epoch == *min_epoch || *max_epoch == min_epoch.saturating_add(1)
+        )
+    }
+
+    pub fn validity_window(&self) -> Option<ValidityWindow<'_>> {
+        match self {
+            TransactionExpiration::None | TransactionExpiration::Epoch(_) => None,
+            TransactionExpiration::ValidDuring {
+                min_epoch,
+                max_epoch,
+                min_timestamp,
+                max_timestamp,
+                chain,
+                nonce: _,
+            }
+            | TransactionExpiration::Validity {
+                min_epoch,
+                max_epoch,
+                min_timestamp,
+                max_timestamp,
+                chain,
+                nonce: _,
+                allowed_proposers: _,
+            } => Some(ValidityWindow {
+                min_epoch,
+                max_epoch,
+                min_timestamp,
+                max_timestamp,
+                chain,
+            }),
+        }
+    }
+
+    /// The committee indices of the validators allowed to propose this transaction in consensus,
+    /// or `None` if any validator may propose it.
+    pub fn allowed_proposers(&self) -> Option<&[u32]> {
+        match self {
+            TransactionExpiration::Validity {
+                allowed_proposers, ..
+            } => Some(allowed_proposers),
+            _ => None,
+        }
+    }
+
+    /// Whether `proposer` (an index into the current epoch's committee) may propose this
+    /// transaction in consensus.
+    pub fn is_allowed_proposer(&self, proposer: u32) -> bool {
+        self.allowed_proposers()
+            .is_none_or(|allowed| allowed.contains(&proposer))
     }
 }
 
@@ -3151,68 +3234,93 @@ impl TransactionDataAPI for TransactionDataV1 {
                     return Err(SuiErrorKind::TransactionExpired.into());
                 }
             }
-            TransactionExpiration::ValidDuring {
-                min_epoch,
-                max_epoch,
-                min_timestamp,
-                max_timestamp,
-                chain,
-                nonce: _,
+            TransactionExpiration::ValidDuring { .. } => {}
+            TransactionExpiration::Validity {
+                allowed_proposers, ..
             } => {
-                if min_timestamp.is_some() || max_timestamp.is_some() {
-                    return Err(UserInputError::Unsupported(
-                        "Timestamp-based transaction expiration is not yet supported".to_string(),
+                fp_ensure!(
+                    config.allowed_proposers(),
+                    UserInputError::Unsupported(
+                        "Restricting the proposers of a transaction is not supported".to_string(),
                     )
-                    .into());
-                }
+                    .into()
+                );
 
-                // Legacy behavior: If ValidDuring is present, it must have either one- or two-epoch
-                // validity, even if the transaction is has other replay-protection.
-                // New behavior: ValidDuring can specify any epoch range. Replay protection is enforced
-                // by sui_transaction_checks::check_replay_protection.
-                match (min_epoch, max_epoch) {
-                    _ if config.relax_valid_during_for_owned_inputs() => (),
-                    (Some(min), Some(max)) => {
-                        if config.enable_multi_epoch_transaction_expiration() {
-                            if !(*max == *min || *max == min.saturating_add(1)) {
-                                return Err(UserInputError::Unsupported(
-                                    "max_epoch must be at most min_epoch + 1".to_string(),
-                                )
-                                .into());
-                            }
-                        } else if min != max {
+                // Canonical encoding: non-empty and strictly increasing, so that a proposer set
+                // cannot be padded with duplicates and lookups can rely on the ordering.
+                fp_ensure!(
+                    !allowed_proposers.is_empty()
+                        && allowed_proposers.windows(2).all(|w| w[0] < w[1]),
+                    UserInputError::InvalidExpiration {
+                        error: "allowed_proposers must be non-empty and strictly increasing"
+                            .to_string(),
+                    }
+                    .into()
+                );
+            }
+        }
+
+        if let Some(ValidityWindow {
+            min_epoch,
+            max_epoch,
+            min_timestamp,
+            max_timestamp,
+            chain,
+        }) = self.expiration().validity_window()
+        {
+            if min_timestamp.is_some() || max_timestamp.is_some() {
+                return Err(UserInputError::Unsupported(
+                    "Timestamp-based transaction expiration is not yet supported".to_string(),
+                )
+                .into());
+            }
+
+            // Legacy behavior: If a validity window is present, it must have either one- or
+            // two-epoch validity, even if the transaction has other replay-protection.
+            // New behavior: any epoch range can be specified. Replay protection is enforced
+            // by sui_transaction_checks::check_replay_protection.
+            match (min_epoch, max_epoch) {
+                _ if config.relax_valid_during_for_owned_inputs() => (),
+                (Some(min), Some(max)) => {
+                    if config.enable_multi_epoch_transaction_expiration() {
+                        if !(*max == *min || *max == min.saturating_add(1)) {
                             return Err(UserInputError::Unsupported(
-                                "min_epoch must equal max_epoch".to_string(),
+                                "max_epoch must be at most min_epoch + 1".to_string(),
                             )
                             .into());
                         }
-                    }
-                    _ => {
+                    } else if min != max {
                         return Err(UserInputError::Unsupported(
-                            "Both min_epoch and max_epoch must be specified".to_string(),
+                            "min_epoch must equal max_epoch".to_string(),
                         )
                         .into());
                     }
                 }
-
-                if *chain != context.chain_identifier {
-                    return Err(UserInputError::InvalidChainId {
-                        provided: format!("{:?}", chain),
-                        expected: format!("{:?}", context.chain_identifier),
-                    }
+                _ => {
+                    return Err(UserInputError::Unsupported(
+                        "Both min_epoch and max_epoch must be specified".to_string(),
+                    )
                     .into());
                 }
+            }
 
-                if let Some(min) = min_epoch
-                    && context.epoch < *min
-                {
-                    return Err(SuiErrorKind::TransactionExpired.into());
+            if *chain != context.chain_identifier {
+                return Err(UserInputError::InvalidChainId {
+                    provided: format!("{:?}", chain),
+                    expected: format!("{:?}", context.chain_identifier),
                 }
-                if let Some(max) = max_epoch
-                    && context.epoch > *max
-                {
-                    return Err(SuiErrorKind::TransactionExpired.into());
-                }
+                .into());
+            }
+
+            if let Some(min) = min_epoch
+                && context.epoch < *min
+            {
+                return Err(SuiErrorKind::TransactionExpired.into());
+            }
+            if let Some(max) = max_epoch
+                && context.epoch > *max
+            {
+                return Err(SuiErrorKind::TransactionExpired.into());
             }
         }
 

@@ -621,6 +621,56 @@ async fn test_submit_transaction_wrong_epoch() {
     assert!(response.is_err());
 }
 
+/// The test committee has a single validator at index 0, so a transaction that only permits
+/// other proposers must be rejected at admission rather than submitted to consensus.
+#[tokio::test]
+async fn test_submit_transaction_disallowed_proposer() {
+    let test_context = TestContext::new().await;
+    assert!(
+        test_context
+            .state
+            .epoch_store_for_testing()
+            .protocol_config()
+            .allowed_proposers()
+    );
+
+    let build = |allowed_proposers: Vec<u32>| {
+        let mut tx_data = TestTransactionBuilder::new(
+            test_context.sender,
+            test_context.gas_object_ref,
+            test_context
+                .state
+                .reference_gas_price_for_testing()
+                .unwrap(),
+        )
+        .transfer_sui(None, test_context.sender)
+        .build();
+        *tx_data.expiration_mut_for_testing() = TransactionExpiration::Validity {
+            min_epoch: Some(0),
+            max_epoch: Some(0),
+            min_timestamp: None,
+            max_timestamp: None,
+            chain: test_context.state.get_chain_identifier(),
+            nonce: 0,
+            allowed_proposers,
+        };
+        test_context
+            .build_submit_request(to_sender_signed_transaction(tx_data, &test_context.keypair))
+    };
+
+    let response = test_context
+        .client
+        .submit_transaction(build(vec![1, 2]), None)
+        .await;
+    assert!(response.is_err(), "{response:?}");
+
+    let response = test_context
+        .client
+        .submit_transaction(build(vec![0, 1]), None)
+        .await;
+    assert!(response.is_ok(), "{response:?}");
+}
+
 #[tokio::test]
 async fn test_submit_transaction_signature_verification_failure() {
     let test_context = TestContext::new().await;

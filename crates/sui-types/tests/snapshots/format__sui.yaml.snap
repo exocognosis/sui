@@ -1305,6 +1305,22 @@ TransactionExpiration:
           - chain:
               TYPENAME: ChainIdentifier
           - nonce: U32
+    3:
+      Validity:
+        STRUCT:
+          - min_epoch:
+              OPTION: U64
+          - max_epoch:
+              OPTION: U64
+          - min_timestamp:
+              OPTION: U64
+          - max_timestamp:
+              OPTION: U64
+          - chain:
+              TYPENAME: ChainIdentifier
+          - nonce: U32
+          - allowed_proposers:
+              SEQ: U32
 TransactionKind:
   ENUM:
     0:

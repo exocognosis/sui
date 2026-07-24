@@ -45,12 +45,13 @@ use sui_types::crypto::{AuthoritySignInfo, RandomnessRound};
 use sui_types::digests::{ChainIdentifier, TransactionEffectsDigest};
 use sui_types::dynamic_field::get_dynamic_field_from_store;
 use sui_types::effects::{TransactionEffects, TransactionEffectsAPI};
-use sui_types::error::{SuiError, SuiErrorKind, SuiResult};
+use sui_types::error::{SuiError, SuiErrorKind, SuiResult, UserInputError};
 use sui_types::executable_transaction::{
     TrustedExecutableTransactionWithAliases, VerifiedExecutableTransaction,
     VerifiedExecutableTransactionWithAliases,
 };
 use sui_types::execution::{ExecutionTimeObservationKey, ExecutionTiming};
+use sui_types::fp_ensure;
 use sui_types::global_state_hash::GlobalStateHash;
 use sui_types::messages_checkpoint::{CheckpointSequenceNumber, CheckpointSummary};
 use sui_types::messages_consensus::{
@@ -1308,6 +1309,43 @@ impl AuthorityPerEpochStore {
             chain_identifier: self.get_chain_identifier(),
             reference_gas_price: self.reference_gas_price(),
         }
+    }
+
+    /// This validator's index in the current epoch's committee, if it is a member.
+    pub fn own_committee_index(&self) -> Option<u32> {
+        self.committee.authority_index(&self.name)
+    }
+
+    /// Checks that the validator at committee index `proposer` is allowed to propose `tx` in
+    /// consensus. Enforced at admission, and again when verifying blocks received from peers,
+    /// where proposal by a disallowed validator is byzantine behavior.
+    pub fn check_allowed_proposer(&self, tx: &TransactionData, proposer: u32) -> SuiResult {
+        // When the feature is disabled, `validity_check` rejects the expiration variant
+        // outright, so there is nothing to enforce here.
+        if !self.protocol_config().allowed_proposers() {
+            return Ok(());
+        }
+        fp_ensure!(
+            tx.expiration().is_allowed_proposer(proposer),
+            UserInputError::ProposerNotAllowed { proposer }.into()
+        );
+        Ok(())
+    }
+
+    /// Checks that this validator is allowed to propose `tx` in consensus.
+    pub fn check_self_allowed_proposer(&self, tx: &TransactionData) -> SuiResult {
+        if !self.protocol_config().allowed_proposers()
+            || tx.expiration().allowed_proposers().is_none()
+        {
+            return Ok(());
+        }
+        let Some(own_index) = self.own_committee_index() else {
+            return Err(SuiErrorKind::InvalidRequest(
+                "this node is not a member of the current committee".to_string(),
+            )
+            .into());
+        };
+        self.check_allowed_proposer(tx, own_index)
     }
 
     pub fn get_state_hash_for_checkpoint(
