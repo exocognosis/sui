@@ -20,7 +20,7 @@ use crate::bigtable::client::PoolConfig;
 /// Java client default.
 pub(crate) const DEFAULT_MAX_ROWS_PER_BIGTABLE_BATCH: usize = 100;
 
-#[derive(Clone, Default, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct IndexerConfig {
     pub ingestion: IngestionConfig,
@@ -39,10 +39,26 @@ pub struct IndexerConfig {
     /// Enable Bigtable batch write flow control by advertising the mutate-rows
     /// rate-limit feature flags and adaptively throttling MutateRows from
     /// `RateLimitInfo`. Requires a single-cluster-routing app profile and pairs
-    /// with Bigtable autoscaling. Defaults to false.
+    /// with Bigtable autoscaling. Enabled by default; set to false to disable.
     pub batch_write_flow_control: bool,
     /// Bigtable connection pool configuration.
     pub bigtable_pool: BigtablePoolLayer,
+}
+
+impl Default for IndexerConfig {
+    fn default() -> Self {
+        Self {
+            ingestion: IngestionConfig::default(),
+            committer: CommitterLayer::default(),
+            pipeline: PipelineLayer::default(),
+            total_max_rows_per_second: None,
+            max_rows_per_second: None,
+            bigtable_connection_pool_size: None,
+            bigtable_channel_timeout_ms: None,
+            batch_write_flow_control: true,
+            bigtable_pool: BigtablePoolLayer::default(),
+        }
+    }
 }
 
 #[derive(Clone, Default, Debug, Deserialize, Serialize)]
@@ -345,10 +361,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn batch_write_flow_control_is_opt_in() {
-        let enabled: IndexerConfig = toml::from_str("batch-write-flow-control = true").unwrap();
+    fn batch_write_flow_control_defaults_on_and_can_be_disabled() {
+        let defaulted: IndexerConfig = toml::from_str("").unwrap();
+        let disabled: IndexerConfig = toml::from_str("batch-write-flow-control = false").unwrap();
 
-        assert!(enabled.batch_write_flow_control);
-        assert!(!IndexerConfig::default().batch_write_flow_control);
+        assert!(IndexerConfig::default().batch_write_flow_control);
+        assert!(defaulted.batch_write_flow_control);
+        assert!(!disabled.batch_write_flow_control);
     }
 }
