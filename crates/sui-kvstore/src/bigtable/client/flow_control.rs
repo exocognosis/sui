@@ -218,7 +218,7 @@ impl ControllerState {
     }
 }
 
-struct RateUpdate {
+struct CompletedObservation {
     observed_start_qps: f64,
     effective_qps: f64,
 }
@@ -272,15 +272,11 @@ impl BatchWriteFlowController {
 
         if let Some(metrics) = &controller.metrics {
             metrics
-                .kv_bt_flow_control_limited
-                .with_label_values(&[&controller.client_name])
-                .set(1);
-            metrics
                 .kv_bt_flow_control_effective_qps
                 .with_label_values(&[&controller.client_name])
                 .set(INITIAL_QPS);
             metrics
-                .kv_bt_flow_control_observed_start_qps
+                .kv_bt_flow_control_last_observation_start_qps
                 .with_label_values(&[&controller.client_name])
                 .set(0.0);
         }
@@ -294,36 +290,36 @@ impl BatchWriteFlowController {
     pub(crate) async fn admit_rpc(&self) -> WriteAdmission<'_> {
         let mut total_wait = Duration::ZERO;
         loop {
-            let (rate_update, reservation) = {
+            let (completed_observation, reservation) = {
                 let mut state = self
                     .state
                     .lock()
                     .expect("flow-control state mutex poisoned");
                 let now = Instant::now();
-                let rate_update = Self::finish_observation_if_ready(&mut state, now);
+                let completed_observation = Self::finish_observation_if_ready(&mut state, now);
                 let reservation = state.reserve_permit(now);
-                (rate_update, reservation)
+                (completed_observation, reservation)
             };
-            if let Some(rate_update) = rate_update {
-                self.emit_rate_update_telemetry(rate_update);
+            if let Some(completed_observation) = completed_observation {
+                self.emit_observation_completed_telemetry(completed_observation);
             }
             total_wait = total_wait.saturating_add(reservation.wait);
             if !reservation.wait.is_zero() {
                 tokio::time::sleep(reservation.wait).await;
             }
 
-            let (rate_update, admitted) = {
+            let (completed_observation, admitted) = {
                 let mut state = self
                     .state
                     .lock()
                     .expect("flow-control state mutex poisoned");
                 let now = Instant::now();
-                let rate_update = Self::finish_observation_if_ready(&mut state, now);
+                let completed_observation = Self::finish_observation_if_ready(&mut state, now);
                 let admitted = state.complete_reservation(reservation);
-                (rate_update, admitted)
+                (completed_observation, admitted)
             };
-            if let Some(rate_update) = rate_update {
-                self.emit_rate_update_telemetry(rate_update);
+            if let Some(completed_observation) = completed_observation {
+                self.emit_observation_completed_telemetry(completed_observation);
             }
             if admitted {
                 if let Some(metrics) = &self.metrics {
@@ -344,7 +340,7 @@ impl BatchWriteFlowController {
     fn finish_observation_if_ready(
         state: &mut ControllerState,
         now: Instant,
-    ) -> Option<RateUpdate> {
+    ) -> Option<CompletedObservation> {
         let observation = state.observation.as_ref()?;
         let elapsed = now.saturating_duration_since(observation.started_at);
         if elapsed < OBSERVATION_WINDOW {
@@ -391,28 +387,28 @@ impl BatchWriteFlowController {
         state.observation = None;
         state.pending = PendingFeedback::default();
 
-        Some(RateUpdate {
+        Some(CompletedObservation {
             observed_start_qps,
             effective_qps,
         })
     }
 
-    fn emit_rate_update_telemetry(&self, rate_update: RateUpdate) {
+    fn emit_observation_completed_telemetry(&self, completed_observation: CompletedObservation) {
         if let Some(metrics) = &self.metrics {
             metrics
                 .kv_bt_flow_control_effective_qps
                 .with_label_values(&[&self.client_name])
-                .set(rate_update.effective_qps);
+                .set(completed_observation.effective_qps);
             metrics
-                .kv_bt_flow_control_observed_start_qps
+                .kv_bt_flow_control_last_observation_start_qps
                 .with_label_values(&[&self.client_name])
-                .set(rate_update.observed_start_qps);
+                .set(completed_observation.observed_start_qps);
         }
-        self.increment_rate_update("applied");
+        self.increment_flow_control_event("observation_completed");
         info!(
-            observed_start_qps = rate_update.observed_start_qps,
-            effective_qps = rate_update.effective_qps,
-            "Batch write flow control: effective rate updated"
+            observed_start_qps = completed_observation.observed_start_qps,
+            effective_qps = completed_observation.effective_qps,
+            "Batch write flow control: feedback observation completed"
         );
     }
 
@@ -420,13 +416,13 @@ impl BatchWriteFlowController {
         let Some(feedback) = Self::validated_server_feedback(info) else {
             return;
         };
-        let (rate_update, started_observation, server_feedback_rejected) = {
+        let (completed_observation, started_observation, server_feedback_rejected) = {
             let mut state = self
                 .state
                 .lock()
                 .expect("flow-control state mutex poisoned");
             let now = Instant::now();
-            let rate_update = Self::finish_observation_if_ready(&mut state, now);
+            let completed_observation = Self::finish_observation_if_ready(&mut state, now);
             let server_feedback_allowed = now >= state.next_server_update_at;
             let healthy_growth_pending = state.pending.allows_growth();
             let (started_observation, server_feedback_rejected) =
@@ -438,10 +434,14 @@ impl BatchWriteFlowController {
                 } else {
                     (false, true)
                 };
-            (rate_update, started_observation, server_feedback_rejected)
+            (
+                completed_observation,
+                started_observation,
+                server_feedback_rejected,
+            )
         };
-        if let Some(rate_update) = rate_update {
-            self.emit_rate_update_telemetry(rate_update);
+        if let Some(completed_observation) = completed_observation {
+            self.emit_observation_completed_telemetry(completed_observation);
         }
         if started_observation {
             self.emit_observation_started_telemetry();
@@ -456,13 +456,13 @@ impl BatchWriteFlowController {
             return;
         }
 
-        let (rate_update, started_observation, server_feedback_rejected) = {
+        let (completed_observation, started_observation, server_feedback_rejected) = {
             let mut state = self
                 .state
                 .lock()
                 .expect("flow-control state mutex poisoned");
             let now = Instant::now();
-            let rate_update = Self::finish_observation_if_ready(&mut state, now);
+            let completed_observation = Self::finish_observation_if_ready(&mut state, now);
             let server_feedback_allowed = now >= state.next_server_update_at;
             let (started_observation, server_feedback_rejected) = if server_feedback_allowed {
                 (
@@ -479,10 +479,14 @@ impl BatchWriteFlowController {
             } else {
                 (false, true)
             };
-            (rate_update, started_observation, server_feedback_rejected)
+            (
+                completed_observation,
+                started_observation,
+                server_feedback_rejected,
+            )
         };
-        if let Some(rate_update) = rate_update {
-            self.emit_rate_update_telemetry(rate_update);
+        if let Some(completed_observation) = completed_observation {
+            self.emit_observation_completed_telemetry(completed_observation);
         }
         if started_observation {
             self.emit_observation_started_telemetry();
@@ -557,19 +561,19 @@ impl BatchWriteFlowController {
     }
 
     fn emit_observation_started_telemetry(&self) {
-        self.increment_rate_update("pending");
+        self.increment_flow_control_event("observation_started");
         info!("Batch write flow control: feedback observation started");
     }
 
     fn emit_server_feedback_rejected_telemetry(&self) {
-        self.increment_rate_update("rejected");
+        self.increment_flow_control_event("feedback_rejected");
     }
 
-    fn increment_rate_update(&self, kind: &str) {
+    fn increment_flow_control_event(&self, event: &str) {
         if let Some(metrics) = &self.metrics {
             metrics
-                .kv_bt_flow_control_rate_updates
-                .with_label_values(&[self.client_name.as_str(), kind])
+                .kv_bt_flow_control_events_total
+                .with_label_values(&[self.client_name.as_str(), event])
                 .inc();
         }
     }
@@ -625,13 +629,13 @@ impl BatchWriteFlowController {
     }
 
     fn complete_stream(&self, rate_generation: u64, elapsed: Duration) {
-        let (rate_update, latency_evaluation) = {
+        let (completed_observation, latency_evaluation) = {
             let mut state = self
                 .state
                 .lock()
                 .expect("flow-control state mutex poisoned");
             let now = Instant::now();
-            let rate_update = Self::finish_observation_if_ready(&mut state, now);
+            let completed_observation = Self::finish_observation_if_ready(&mut state, now);
             let latency_evaluation = if rate_generation != state.rate_generation {
                 None
             } else {
@@ -641,11 +645,11 @@ impl BatchWriteFlowController {
                 state.latency_samples = state.latency_samples.saturating_add(1);
                 Self::evaluate_latency_if_ready(&mut state, now)
             };
-            (rate_update, latency_evaluation)
+            (completed_observation, latency_evaluation)
         };
 
-        if let Some(rate_update) = rate_update {
-            self.emit_rate_update_telemetry(rate_update);
+        if let Some(completed_observation) = completed_observation {
+            self.emit_observation_completed_telemetry(completed_observation);
         }
         if latency_evaluation
             .as_ref()
@@ -656,7 +660,7 @@ impl BatchWriteFlowController {
         if let Some(latency_evaluation) = latency_evaluation {
             if let Some(metrics) = &self.metrics {
                 metrics
-                    .kv_bt_flow_control_write_latency_ms
+                    .kv_bt_flow_control_write_latency_window_avg_ms
                     .with_label_values(&[&self.client_name])
                     .set(latency_evaluation.window_avg_micros / 1_000.0);
                 if let Some(baseline_micros) = latency_evaluation.baseline_micros {
@@ -863,15 +867,15 @@ mod tests {
     }
 
     fn finish_ready_observation(controller: &BatchWriteFlowController) {
-        let rate_update = {
+        let completed_observation = {
             let mut state = controller
                 .state
                 .lock()
                 .expect("flow-control state mutex poisoned");
             BatchWriteFlowController::finish_observation_if_ready(&mut state, Instant::now())
         };
-        if let Some(rate_update) = rate_update {
-            controller.emit_rate_update_telemetry(rate_update);
+        if let Some(completed_observation) = completed_observation {
+            controller.emit_observation_completed_telemetry(completed_observation);
         }
     }
 
@@ -918,10 +922,10 @@ mod tests {
         finish_ready_observation(controller);
     }
 
-    fn rate_update_count(metrics: &KvMetrics, client: &str, kind: &str) -> u64 {
+    fn flow_control_event_count(metrics: &KvMetrics, client: &str, event: &str) -> u64 {
         metrics
-            .kv_bt_flow_control_rate_updates
-            .with_label_values(&[client, kind])
+            .kv_bt_flow_control_events_total
+            .with_label_values(&[client, event])
             .get()
     }
 
@@ -996,10 +1000,6 @@ mod tests {
                 .server_factor,
             Some(MIN_FACTOR)
         );
-        drop(lower.admit_rpc().await);
-        tokio::time::advance(Duration::from_secs(10)).await;
-        finish_ready_observation(&lower);
-        assert_effective_qps(&lower, MIN_QPS);
 
         let upper = BatchWriteFlowController::new("upper".to_owned(), None);
         learn_healthy_baseline(&upper);
@@ -1015,6 +1015,32 @@ mod tests {
                 .server_factor,
             Some(MAX_FACTOR)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn server_factor_application_is_bounded_by_min_qps() {
+        let controller = BatchWriteFlowController::new("test".to_owned(), None);
+        controller.on_server_feedback(Some(&rate_limit_info(0.3, DEFAULT_PERIOD)));
+        drop(controller.admit_rpc().await);
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        finish_ready_observation(&controller);
+
+        assert_effective_qps(&controller, MIN_QPS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn server_factor_application_is_bounded_by_max_qps() {
+        let controller = BatchWriteFlowController::new("test".to_owned(), None);
+        learn_healthy_baseline(&controller);
+        set_effective_qps_fixture(&controller, MAX_QPS * 0.9);
+        make_latency_evaluation_ready(&controller);
+        record_latency_samples(&controller, MIN_WINDOW_SAMPLES, Duration::from_millis(20));
+        controller.on_server_feedback(Some(&rate_limit_info(2.0, DEFAULT_PERIOD)));
+
+        finish_observation_with_starts(&controller, (MAX_QPS * 0.9) as u64);
+
+        assert_effective_qps(&controller, MAX_QPS);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1091,8 +1117,12 @@ mod tests {
         record_latency_samples(&controller, MIN_WINDOW_SAMPLES, Duration::from_millis(20));
 
         finish_observation_with_starts(&controller, 7);
-
         assert_effective_qps(&controller, INITIAL_QPS);
+
+        make_latency_evaluation_ready(&controller);
+        record_latency_samples(&controller, MIN_WINDOW_SAMPLES, Duration::from_millis(20));
+        finish_observation_with_starts(&controller, 8);
+        assert_effective_qps(&controller, INITIAL_QPS * HEALTHY_RECOVERY_FACTOR);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1245,13 +1275,6 @@ mod tests {
         let controller = BatchWriteFlowController::new("period".to_owned(), Some(metrics.clone()));
         assert_eq!(
             metrics
-                .kv_bt_flow_control_limited
-                .with_label_values(&["period"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
                 .kv_bt_flow_control_effective_qps
                 .with_label_values(&["period"])
                 .get(),
@@ -1259,7 +1282,7 @@ mod tests {
         );
         assert_eq!(
             metrics
-                .kv_bt_flow_control_observed_start_qps
+                .kv_bt_flow_control_last_observation_start_qps
                 .with_label_values(&["period"])
                 .get(),
             0.0
@@ -1267,16 +1290,25 @@ mod tests {
 
         let period = Duration::from_secs(2);
         controller.on_server_feedback(Some(&rate_limit_info(1.0, period)));
-        assert_eq!(rate_update_count(&metrics, "period", "pending"), 1);
+        assert_eq!(
+            flow_control_event_count(&metrics, "period", "observation_started"),
+            1
+        );
         admit_rpcs(&controller, 10).await;
         finish_observation(&controller).await;
         assert_effective_qps(&controller, 10.0);
-        assert_eq!(rate_update_count(&metrics, "period", "applied"), 1);
+        assert_eq!(
+            flow_control_event_count(&metrics, "period", "observation_completed"),
+            1
+        );
 
         tokio::time::advance(Duration::from_secs(1)).await;
         controller.on_server_feedback(Some(&rate_limit_info(MIN_FACTOR, period)));
         fail_admission(&controller, Code::ResourceExhausted);
-        assert_eq!(rate_update_count(&metrics, "period", "rejected"), 2);
+        assert_eq!(
+            flow_control_event_count(&metrics, "period", "feedback_rejected"),
+            2
+        );
         assert!(
             controller
                 .state
@@ -1288,12 +1320,18 @@ mod tests {
 
         tokio::time::advance(Duration::from_secs(1)).await;
         controller.on_server_feedback(Some(&rate_limit_info(MIN_FACTOR, period)));
-        assert_eq!(rate_update_count(&metrics, "period", "pending"), 2);
+        assert_eq!(
+            flow_control_event_count(&metrics, "period", "observation_started"),
+            2
+        );
         assert_effective_qps(&controller, 10.0);
         admit_rpcs(&controller, 10).await;
         finish_observation(&controller).await;
         assert_effective_qps(&controller, 7.0);
-        assert_eq!(rate_update_count(&metrics, "period", "applied"), 2);
+        assert_eq!(
+            flow_control_event_count(&metrics, "period", "observation_completed"),
+            2
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1516,19 +1554,54 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn healthy_latency_updates_baseline_with_ewma() {
+        let controller = BatchWriteFlowController::new("test".to_owned(), None);
+        learn_healthy_baseline(&controller);
+        make_latency_evaluation_ready(&controller);
+
+        record_latency_samples(&controller, MIN_WINDOW_SAMPLES, Duration::from_millis(25));
+
+        assert_eq!(baseline_micros(&controller), Some(21_000.0));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn stale_elevated_baseline_drifts_until_healthy() {
         let controller = BatchWriteFlowController::new("test".to_owned(), None);
         learn_healthy_baseline(&controller);
 
-        let mut reached_healthy = false;
-        for _ in 0..BASELINE_STALE_EVALS + 10 {
+        for evaluation in 1..BASELINE_STALE_EVALS {
             tokio::time::advance(LATENCY_EVALUATION_PERIOD).await;
             record_latency_samples(&controller, MIN_WINDOW_SAMPLES, Duration::from_millis(40));
             let state = controller
                 .state
                 .lock()
                 .expect("flow-control state mutex poisoned");
-            if state.non_healthy_evals == 0 {
+            assert_eq!(state.non_healthy_evals, evaluation);
+            assert_eq!(state.baseline_write_latency_micros, Some(20_000.0));
+        }
+
+        tokio::time::advance(LATENCY_EVALUATION_PERIOD).await;
+        record_latency_samples(&controller, MIN_WINDOW_SAMPLES, Duration::from_millis(40));
+        {
+            let state = controller
+                .state
+                .lock()
+                .expect("flow-control state mutex poisoned");
+            assert_eq!(state.non_healthy_evals, BASELINE_STALE_EVALS);
+            assert_eq!(state.baseline_write_latency_micros, Some(21_000.0));
+        }
+
+        let mut reached_healthy = false;
+        for _ in 0..BASELINE_STALE_EVALS {
+            tokio::time::advance(LATENCY_EVALUATION_PERIOD).await;
+            record_latency_samples(&controller, MIN_WINDOW_SAMPLES, Duration::from_millis(40));
+            if controller
+                .state
+                .lock()
+                .expect("flow-control state mutex poisoned")
+                .non_healthy_evals
+                == 0
+            {
                 reached_healthy = true;
                 break;
             }
@@ -1538,6 +1611,6 @@ mod tests {
             reached_healthy,
             "stale elevated baseline never reached healthy"
         );
-        assert!(baseline_micros(&controller).is_some_and(|baseline| baseline > 20_000.0));
+        assert!(baseline_micros(&controller).is_some_and(|baseline| baseline > 21_000.0));
     }
 }
