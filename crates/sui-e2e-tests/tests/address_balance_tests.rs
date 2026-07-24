@@ -335,8 +335,8 @@ async fn test_deposits() {
             .get_transaction_cache_reader()
             .get_executed_effects(&settlement_digest)
             .expect("settlement digest should exist");
-        let input_consensus_objects = settlement_effects.input_consensus_objects();
-        input_consensus_objects.iter().find(|input_consensus_object| {
+        let accessed_consensus_objects = settlement_effects.accessed_consensus_objects();
+        accessed_consensus_objects.iter().find(|input_consensus_object| {
             matches!(input_consensus_object, InputConsensusObject::ReadOnly(obj_ref) if obj_ref.0 == SUI_ACCUMULATOR_ROOT_OBJECT_ID)
         }).expect("settlement should have accumulator root object as read-only input consensus object");
     });
@@ -612,10 +612,15 @@ async fn test_address_balance_gas() {
 #[sim_test]
 async fn test_address_balance_gas_v3_accumulator_sign() {
     let mut test_env = TestEnvBuilder::new()
+        .with_test_cluster_builder_cb(Box::new(|builder| {
+            builder.with_protocol_version(118.into())
+        }))
         .with_proto_override_cb(Box::new(|_, mut cfg| {
-            cfg.set_execution_version_for_testing(3);
-            // set up config values that would otherwise be incompatible with the execution version
-            cfg.set_gas_model_version_for_testing(11);
+            cfg.set_merge_randomness_into_checkpoint_for_testing(true);
+            cfg.set_timestamp_based_epoch_close_for_testing(true);
+            cfg.set_split_checkpoints_in_consensus_handler_for_testing(true);
+            cfg.set_enable_accumulators_for_testing(true);
+            cfg.set_enable_address_balance_gas_payments_for_testing(true);
             cfg
         }))
         .build()
